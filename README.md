@@ -1,18 +1,31 @@
 # Weather Agent
 
-A LangGraph agent with a weather tool and an SSE chat. `POST /agent/execute` takes a
-message, runs the graph (model ↔ tools) and streams the `astream_events` v2 `StreamEvent`s
-back as `text/event-stream`. The front end reads the stream and paints each event type as
-a separate state — tool call, final text, tool result — while highlighting the active
-graph node.
+A LangGraph weather agent that streams model tokens, tool calls, and tool results over
+FastAPI SSE to a vanilla JS chat UI with a live execution graph.
 
 **Live demo:** https://weather-agent-beta.vercel.app · **Source:** https://github.com/marcusbtc/weather-agent
 
-![Weather LangGraph Agent: thread sidebar, collapsed stream and tool call, reply, weather card, Show graph toggle and the graph under the composer](docs/screenshot.png)
+![Weather LangGraph Agent showing a finished answer, expanded get_weather tool call, weather card tool result, thread sidebar, Show graph toggle, and the live graph](docs/screenshot.png)
 
-The demo runs with no API key. Without `OPENAI_API_KEY` the agent falls back to
-`FakeWeatherChatModel`: the graph, the tool, the event stream and the SSE are all real;
-only the LLM is replaced. The front end is the same either way.
+### What it shows technically
+
+- **LangGraph graph with a tool:** a `StateGraph` cycling between `model` and `tools`
+  (`ToolNode` + `tools_condition`) to call `get_weather(city)` and return to the model for
+  the final answer.
+- **`astream_events` v2:** streams raw `chat_model` and `tool` `StreamEvent`s directly from
+  the compiled graph (`version="v2"`, `include_types=["chat_model", "tool"]`).
+- **SSE streaming through FastAPI:** `POST /agent/execute` serializes each `StreamEvent`
+  with `langchain_core.load.dumps` into `text/event-stream` frames; `GET /agent/graph`
+  exposes the compiled graph topology.
+- **Event-driven front end:** plain HTML/CSS/ES modules (no build step) dispatch on
+  `on_chat_model_*` and `on_tool_*` to paint streaming draft tokens, tool calls, tool
+  results, and the active SVG graph node as separate states.
+
+The live demo runs with no API key: without `OPENAI_API_KEY` the agent falls back to
+`FakeWeatherChatModel`, and `get_weather` defaults to a stub (`22°C`, `parcialmente
+nublado`). The graph, tool call, `astream_events` v2 stream, SSE framing, and front end are
+all real — only the LLM and weather lookup are mocked by default, and both can be switched
+to a live model and live Open-Meteo data via `.env`.
 
 ## What the UI does
 
@@ -25,10 +38,13 @@ only the LLM is replaced. The front end is the same either way.
   seasons). Each chip sends that prompt.
 - **Show graph** (next to Send) hides the SVG under the composer. The choice is kept in
   `localStorage` as `weather-agent:graph-visible`.
-- **Stream** and **Tool call** start collapsed so the sentence can lead.
+- **Stream** and **Tool call** start collapsed so the sentence can lead (expanded in the
+  screenshots to show the payload and events).
 - **Tool result** waits until that sentence finishes streaming, then appears below it.
   The weather card (temperature, condition, city) is on the card; **JSON** sits on the
   same header row and expands the raw payload.
+
+![Expanded Stream panel displaying raw astream_events v2 frames — on_chat_model_stream, on_chat_model_end, on_tool_start, on_tool_end, and on_chat_model_start — above the Tool call, reply, Tool result, and live graph](docs/screenshot-stream.png)
 
 ## How it works
 
@@ -53,12 +69,13 @@ graph LR
    else throws — and paints:
    - `on_chat_model_stream` tokens concatenate into a **draft** (text tokens as text,
      `tool_call_chunks` as the tool call being assembled: `get_weather({"city":"São Pa…`);
-   - `on_chat_model_end` replaces that pass's draft with the **final text**, or with
-     **tool call** blocks when the message has `tool_calls`;
+   - `on_chat_model_end` replaces that pass's draft with the **final text** (and flushes
+     any held tool result), or adds **tool call** blocks when the message has `tool_calls`;
+     when there are no `tool_calls`, it highlights the `end` node;
    - `on_tool_start` marks the tool call as running; `on_tool_end` builds the **tool
-     result** card but holds it until the next text pass finishes;
-   - every event lights up its graph node (`metadata.langgraph_node`) and is listed in the
-     **Stream** panel.
+     result** card and holds it until the next text pass finishes;
+   - every event lights up its graph node (`metadata.langgraph_node`) and active edge, and
+     is listed in the **Stream** panel.
 
 ## Running locally
 
@@ -111,7 +128,7 @@ always
 
 With `WEATHER_SOURCE=live` it geocodes the city and reads the current temperature and WMO
 weather code from [Open-Meteo](https://open-meteo.com/), keeping the same JSON shape. The
-demo in the screenshot uses `live`.
+screenshots above and the live Vercel demo use the default stub.
 
 ### The fake chat model
 
@@ -125,7 +142,7 @@ demoed and tested without a key.
 - no `OPENAI_API_KEY`, or
 - `MODEL_SOURCE=fake` (even if a key is set).
 
-The Vercel demo uses this path.
+The Vercel demo uses this path (along with the default stub weather tool).
 
 **What it does**
 
@@ -162,6 +179,8 @@ event: on_tool_start
 data: {"event": "on_tool_start", "name": "get_weather", "data": {"input": {"city": "São Paulo"}}, ...}
 ```
 
+With the fake model, `name` is `"FakeWeatherChatModel"` instead of `"ChatOpenAI"`.
+
 `GET /agent/graph` returns the compiled graph's nodes and edges (`{nodes, edges}`, with
 conditional edges flagged); the front end draws it as SVG.
 
@@ -171,9 +190,9 @@ conditional edges flagged); the front end draws it as SVG.
 uv run pytest
 ```
 
-Tool (stub and live routing), Open-Meteo client (mocked transport), graph routing, agent
-event order, SSE encoding, the front↔back contract, and the HTTP routes — all with the fake
-model, no network.
+Tool (stub and live routing), Open-Meteo client (mocked transport), condition
+translations, fake model behavior, graph routing, agent event order, SSE encoding, the
+front↔back contract, and the HTTP routes — all offline, no network.
 
 ## Deploying to Vercel
 
@@ -207,7 +226,9 @@ web/
   view.js         blocks: draft, tool call, held tool result, final text; Stream panel
   graph.js        graph SVG (layered layout) and active node
 tests/
-docs/adr/         architecture decisions
+docs/
+  adr/            architecture decisions
+  screenshot.png, screenshot-stream.png
 CONTEXT.md        domain glossary
 ```
 
